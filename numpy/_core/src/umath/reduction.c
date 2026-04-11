@@ -21,6 +21,8 @@
 #include "array_coercion.h"
 #include "array_method.h"
 #include "ctors.h"
+#include "dtype_transfer.h"
+#include "dtypemeta.h"
 #include "refcount.h"
 
 #include "numpy/ufuncobject.h"
@@ -456,4 +458,474 @@ fail:
     }
 
     return NULL;
+}
+
+
+static int
+minmax_reduce_loop(PyArrayMethod_Context *context,
+        PyArrayMethod_StridedLoop *strided_loop, NpyAuxData *auxdata,
+        NpyIter *iter, char **dataptrs, npy_intp const *strides,
+        npy_intp const *countptr, NpyIter_IterNextFunc *iternext,
+        int needs_api, npy_intp skip_first_count)
+{
+    int retval = 0;
+    npy_bool masked;
+
+    NPY_BEGIN_THREADS_DEF;
+    masked = (NpyIter_GetNOp(iter) == 4);
+
+    if (!needs_api) {
+        NPY_BEGIN_THREADS_THRESHOLDED(NpyIter_GetIterSize(iter));
+    }
+
+    if (skip_first_count > 0) {
+        assert(!masked);  /* Path currently not available for masked */
+        while (1) {
+            npy_intp count = *countptr;
+
+            /*
+             * The results were initialized from the first element already, so
+             * skip the corresponding first-visit input elements.
+             */
+            if (NpyIter_IsFirstVisit(iter, 1)) {
+                if (strides[1] == 0) {
+                    --count;
+                    --skip_first_count;
+                    dataptrs[0] += strides[0];
+                }
+                else {
+                    skip_first_count -= count;
+                    count = 0;
+                }
+            }
+            if (count > 0) {
+                retval = strided_loop(context,
+                        dataptrs, &count, strides, auxdata);
+                if (retval < 0) {
+                    goto finish_loop;
+                }
+            }
+
+            if (!iternext(iter)) {
+                goto finish_loop;
+            }
+            if (skip_first_count == 0) {
+                break;
+            }
+        }
+    }
+
+    do {
+        retval = strided_loop(context,
+                dataptrs, countptr, strides, auxdata);
+        if (retval < 0) {
+            goto finish_loop;
+        }
+    } while (iternext(iter));
+
+finish_loop:
+    NPY_END_THREADS;
+    return retval;
+}
+
+
+static int
+minmax_initial_missing(PyObject *initial)
+{
+    return initial == NULL || initial == Py_None;
+}
+
+
+static int
+minmax_outputs_compatible(PyBoundArrayMethodObject *bmeth,
+        PyArrayObject *out_min, PyArrayObject *out_max)
+{
+    if (out_min != NULL
+            && NPY_DTYPE(PyArray_DESCR(out_min)) != bmeth->dtypes[1]) {
+        return 0;
+    }
+    if (out_max != NULL
+            && NPY_DTYPE(PyArray_DESCR(out_max)) != bmeth->dtypes[2]) {
+        return 0;
+    }
+    return 1;
+}
+
+
+static int
+PyArray_MinMaxReduceWrapper(PyArrayMethod_Context *context,
+        PyArrayObject *operand, PyArrayObject *out_min,
+        PyArrayObject *out_max, PyArrayObject *wheremask,
+        npy_bool *axis_flags, int keepdims,
+        PyObject *initial_min, PyObject *initial_max,
+        npy_intp buffersize, const char *funcname, int errormask,
+        PyArrayObject **result_min, PyArrayObject **result_max)
+{
+    assert(context->method->nin == 1);
+    assert(context->method->nout == 2);
+
+    npy_intp skip_first_count = 0;
+    PyArrayObject *iter_result_min = NULL;
+    PyArrayObject *iter_result_max = NULL;
+
+    NpyIter *iter = NULL;
+    PyArrayObject *op[4];
+    PyArray_Descr *op_dtypes[4];
+    npy_uint32 it_flags, op_flags[4];
+    NpyAuxData *auxdata = NULL;
+    char *initial_bufs[2] = {NULL, NULL};
+    npy_bool has_initial = !(
+            minmax_initial_missing(initial_min)
+            && minmax_initial_missing(initial_max));
+
+    if (!(context->method->flags & NPY_METH_IS_REORDERABLE)
+            && count_axes(PyArray_NDIM(operand), axis_flags) > 1) {
+        PyErr_Format(PyExc_ValueError,
+                "reduction operation '%s' is not reorderable, "
+                "so at most one axis may be specified",
+                funcname);
+        goto fail;
+    }
+
+    op[0] = operand;
+    op[1] = out_min;
+    op[2] = out_max;
+    op_dtypes[0] = context->descriptors[0];
+    op_dtypes[1] = context->descriptors[1];
+    op_dtypes[2] = context->descriptors[2];
+
+    it_flags = NPY_ITER_BUFFERED |
+            NPY_ITER_EXTERNAL_LOOP |
+            NPY_ITER_GROWINNER |
+            NPY_ITER_ZEROSIZE_OK |
+            NPY_ITER_REFS_OK |
+            NPY_ITER_DELAY_BUFALLOC |
+            NPY_ITER_DONT_NEGATE_STRIDES |
+            NPY_ITER_COPY_IF_OVERLAP;
+
+    op_flags[0] = NPY_ITER_READONLY |
+                  NPY_ITER_ALIGNED |
+                  NPY_ITER_NO_BROADCAST;
+    op_flags[1] = NPY_ITER_READWRITE |
+                  NPY_ITER_ALIGNED |
+                  NPY_ITER_ALLOCATE |
+                  NPY_ITER_NO_SUBTYPE;
+    op_flags[2] = NPY_ITER_READWRITE |
+                  NPY_ITER_ALIGNED |
+                  NPY_ITER_ALLOCATE |
+                  NPY_ITER_NO_SUBTYPE;
+
+    if (wheremask != NULL) {
+        op[3] = wheremask;
+        op_dtypes[3] = PyArray_DESCR(wheremask);
+        assert(op_dtypes[3]->type_num == NPY_BOOL);
+        op_flags[3] = NPY_ITER_READONLY;
+    }
+
+    int result_axes_min[NPY_MAXDIMS];
+    int result_axes_max[NPY_MAXDIMS];
+    int *op_axes[4] = {NULL, result_axes_min, result_axes_max, NULL};
+
+    int curr_axis = 0;
+    for (int i = 0; i < PyArray_NDIM(operand); i++) {
+        int axis_value;
+        if (axis_flags[i]) {
+            if (keepdims) {
+                axis_value = NPY_ITER_REDUCTION_AXIS(curr_axis);
+                curr_axis++;
+            }
+            else {
+                axis_value = NPY_ITER_REDUCTION_AXIS(-1);
+            }
+        }
+        else {
+            axis_value = curr_axis;
+            curr_axis++;
+        }
+        result_axes_min[i] = axis_value;
+        result_axes_max[i] = axis_value;
+    }
+    if (out_min != NULL && NPY_UNLIKELY(curr_axis != PyArray_NDIM(out_min))) {
+        if (keepdims) {
+            PyErr_Format(PyExc_ValueError,
+                    "output parameter for reduction operation %s has the "
+                    "wrong number of dimensions: Found %d but expected %d "
+                    "(must match the operand's when keepdims=True)",
+                    funcname, PyArray_NDIM(out_min), curr_axis);
+        }
+        else {
+            PyErr_Format(PyExc_ValueError,
+                    "output parameter for reduction operation %s has the "
+                    "wrong number of dimensions: Found %d but expected %d",
+                    funcname, PyArray_NDIM(out_min), curr_axis);
+        }
+        goto fail;
+    }
+    if (out_max != NULL && NPY_UNLIKELY(curr_axis != PyArray_NDIM(out_max))) {
+        if (keepdims) {
+            PyErr_Format(PyExc_ValueError,
+                    "output parameter for reduction operation %s has the "
+                    "wrong number of dimensions: Found %d but expected %d "
+                    "(must match the operand's when keepdims=True)",
+                    funcname, PyArray_NDIM(out_max), curr_axis);
+        }
+        else {
+            PyErr_Format(PyExc_ValueError,
+                    "output parameter for reduction operation %s has the "
+                    "wrong number of dimensions: Found %d but expected %d",
+                    funcname, PyArray_NDIM(out_max), curr_axis);
+        }
+        goto fail;
+    }
+
+    iter = NpyIter_AdvancedNew(wheremask == NULL ? 3 : 4, op, it_flags,
+                               NPY_KEEPORDER, NPY_UNSAFE_CASTING,
+                               op_flags, op_dtypes, PyArray_NDIM(operand),
+                               op_axes, NULL, buffersize);
+    if (iter == NULL) {
+        goto fail;
+    }
+
+    npy_bool empty_iteration = NpyIter_GetIterSize(iter) == 0;
+    PyArrayObject **iter_operands = NpyIter_GetOperandArray(iter);
+    iter_result_min = iter_operands[1];
+    iter_result_max = iter_operands[2];
+
+    if (has_initial) {
+        initial_bufs[0] = PyMem_Calloc(1, op_dtypes[1]->elsize);
+        initial_bufs[1] = PyMem_Calloc(1, op_dtypes[2]->elsize);
+        if (initial_bufs[0] == NULL || initial_bufs[1] == NULL) {
+            PyErr_NoMemory();
+            goto fail;
+        }
+        if (PyArray_Pack(op_dtypes[1], initial_bufs[0], initial_min) < 0) {
+            goto fail;
+        }
+        if (PyArray_Pack(op_dtypes[2], initial_bufs[1], initial_max) < 0) {
+            goto fail;
+        }
+    }
+
+    PyArrayMethod_StridedLoop *strided_loop;
+    NPY_ARRAYMETHOD_FLAGS flags;
+    npy_intp *strideptr = NpyIter_GetInnerStrideArray(iter);
+    if (wheremask != NULL) {
+        if (PyArrayMethod_GetMaskedStridedLoop(context,
+                1, strideptr, &strided_loop, &auxdata, &flags) < 0) {
+            goto fail;
+        }
+    }
+    else {
+        if (context->method->get_strided_loop(context,
+                1, 0, strideptr, &strided_loop, &auxdata, &flags) < 0) {
+            goto fail;
+        }
+    }
+    flags = PyArrayMethod_COMBINED_FLAGS(flags, NpyIter_GetTransferFlags(iter));
+
+    int needs_api = (flags & NPY_METH_REQUIRES_PYAPI) != 0;
+    if (!(flags & NPY_METH_NO_FLOATINGPOINT_ERRORS)) {
+        npy_clear_floatstatus_barrier((char *)&iter);
+    }
+
+    if (has_initial) {
+        if (raw_array_assign_scalar(
+                PyArray_NDIM(iter_result_min), PyArray_DIMS(iter_result_min),
+                PyArray_DESCR(iter_result_min),
+                PyArray_BYTES(iter_result_min), PyArray_STRIDES(iter_result_min),
+                op_dtypes[1], initial_bufs[0], NPY_UNSAFE_CASTING) < 0) {
+            goto fail;
+        }
+        if (raw_array_assign_scalar(
+                PyArray_NDIM(iter_result_max), PyArray_DIMS(iter_result_max),
+                PyArray_DESCR(iter_result_max),
+                PyArray_BYTES(iter_result_max), PyArray_STRIDES(iter_result_max),
+                op_dtypes[2], initial_bufs[1], NPY_UNSAFE_CASTING) < 0) {
+            goto fail;
+        }
+    }
+    else {
+        if (wheremask != NULL) {
+            PyErr_Format(PyExc_ValueError,
+                    "reduction operation '%s' does not have an identity, "
+                    "so to use a where mask one has to specify 'initial'",
+                    funcname);
+            goto fail;
+        }
+
+        skip_first_count = PyArray_CopyInitialReduceValues(
+                iter_result_min, operand, axis_flags, funcname, keepdims);
+        if (skip_first_count < 0) {
+            goto fail;
+        }
+        if (PyArray_CopyInitialReduceValues(
+                iter_result_max, operand, axis_flags, funcname, keepdims) < 0) {
+            goto fail;
+        }
+    }
+
+    if (!NpyIter_Reset(iter, NULL)) {
+        goto fail;
+    }
+
+    if (!empty_iteration) {
+        NpyIter_IterNextFunc *iternext = NpyIter_GetIterNext(iter, NULL);
+        char **dataptr;
+        npy_intp *countptr;
+
+        if (iternext == NULL) {
+            goto fail;
+        }
+        dataptr = NpyIter_GetDataPtrArray(iter);
+        countptr = NpyIter_GetInnerLoopSizePtr(iter);
+
+        if (minmax_reduce_loop(context, strided_loop, auxdata,
+                iter, dataptr, strideptr, countptr, iternext,
+                needs_api, skip_first_count) < 0) {
+            goto fail;
+        }
+    }
+
+    if (!(flags & NPY_METH_NO_FLOATINGPOINT_ERRORS)) {
+        if (_check_ufunc_fperr(errormask, "reduce") < 0) {
+            goto fail;
+        }
+    }
+
+    if (out_min != NULL) {
+        *result_min = (PyArrayObject *)Py_NewRef(out_min);
+    }
+    else {
+        *result_min = (PyArrayObject *)Py_NewRef(iter_result_min);
+    }
+    if (out_max != NULL) {
+        *result_max = (PyArrayObject *)Py_NewRef(out_max);
+    }
+    else {
+        *result_max = (PyArrayObject *)Py_NewRef(iter_result_max);
+    }
+
+    for (int i = 0; i < 2; i++) {
+        if (initial_bufs[i] != NULL && PyDataType_REFCHK(op_dtypes[i + 1])) {
+            PyArray_ClearBuffer(op_dtypes[i + 1], initial_bufs[i], 0, 1, 1);
+        }
+        PyMem_FREE(initial_bufs[i]);
+    }
+    NPY_AUXDATA_FREE(auxdata);
+    if (!NpyIter_Deallocate(iter)) {
+        Py_DECREF(*result_min);
+        Py_DECREF(*result_max);
+        *result_min = NULL;
+        *result_max = NULL;
+        return -1;
+    }
+    return 0;
+
+fail:
+    for (int i = 0; i < 2; i++) {
+        if (initial_bufs[i] != NULL && PyDataType_REFCHK(op_dtypes[i + 1])) {
+            PyArray_ClearBuffer(op_dtypes[i + 1], initial_bufs[i], 0, 1, 1);
+        }
+        PyMem_FREE(initial_bufs[i]);
+    }
+    NPY_AUXDATA_FREE(auxdata);
+    if (iter != NULL) {
+        NpyIter_Deallocate(iter);
+    }
+    return -1;
+}
+
+
+NPY_NO_EXPORT int
+PyArray_MinMaxReduction(PyArrayObject *operand,
+        PyArrayObject *out_min, PyArrayObject *out_max,
+        PyArrayObject *wheremask, int naxes, int *axes, int keepdims,
+        PyObject *initial_min, PyObject *initial_max, const char *funcname,
+        PyArrayObject **result_min, PyArrayObject **result_max)
+{
+    int ndim = PyArray_NDIM(operand);
+    npy_bool axis_flags[NPY_MAXDIMS];
+    int buffersize = 0, errormask = 0;
+    PyBoundArrayMethodObject *bmeth =
+            NPY_DT_SLOTS(NPY_DTYPE(PyArray_DESCR(operand)))->minmax_meth;
+    PyArray_Descr *given_descrs[3] = {
+            PyArray_DESCR(operand),
+            out_min == NULL ? NULL : PyArray_DESCR(out_min),
+            out_max == NULL ? NULL : PyArray_DESCR(out_max),
+    };
+    PyArray_Descr *loop_descrs[3] = {NULL, NULL, NULL};
+    npy_intp view_offset = NPY_MIN_INTP;
+
+    *result_min = NULL;
+    *result_max = NULL;
+
+    if (bmeth == NULL) {
+        return 0;
+    }
+    if (!minmax_outputs_compatible(bmeth, out_min, out_max)) {
+        return 0;
+    }
+    if (minmax_initial_missing(initial_min) != minmax_initial_missing(initial_max)) {
+        return 0;
+    }
+
+    memset(axis_flags, 0, ndim);
+    for (int iaxes = 0; iaxes < naxes; ++iaxes) {
+        int axis = axes[iaxes];
+        if (axis_flags[axis]) {
+            PyErr_SetString(PyExc_ValueError,
+                    "duplicate value in 'axis'");
+            return -1;
+        }
+        axis_flags[axis] = 1;
+    }
+
+    if (_get_bufsize_errmask(&buffersize, &errormask) < 0) {
+        return -1;
+    }
+
+    if (bmeth->method->resolve_descriptors(
+            bmeth->method, bmeth->dtypes, given_descrs,
+            loop_descrs, &view_offset) < 0) {
+        return -1;
+    }
+    if (out_min != NULL
+            && !PyArray_EquivTypes(loop_descrs[1], PyArray_DESCR(out_min))) {
+        PyErr_Format(PyExc_TypeError,
+                "the resolved dtype is not compatible with the provided "
+                "minimum output. Resolved %R, got %R",
+                loop_descrs[1], PyArray_DESCR(out_min));
+        goto fail;
+    }
+    if (out_max != NULL
+            && !PyArray_EquivTypes(loop_descrs[2], PyArray_DESCR(out_max))) {
+        PyErr_Format(PyExc_TypeError,
+                "the resolved dtype is not compatible with the provided "
+                "maximum output. Resolved %R, got %R",
+                loop_descrs[2], PyArray_DESCR(out_max));
+        goto fail;
+    }
+
+    PyArrayMethod_Context context;
+    NPY_context_init(&context, loop_descrs);
+    context.method = bmeth->method;
+
+    int ret = PyArray_MinMaxReduceWrapper(&context,
+            operand, out_min, out_max, wheremask,
+            axis_flags, keepdims, initial_min, initial_max,
+            buffersize, funcname, errormask, result_min, result_max);
+    if (ret < 0) {
+        goto fail;
+    }
+
+    for (int i = 0; i < 3; i++) {
+        Py_DECREF(loop_descrs[i]);
+    }
+    return 1;
+
+fail:
+    for (int i = 0; i < 3; i++) {
+        Py_XDECREF(loop_descrs[i]);
+    }
+    return -1;
 }

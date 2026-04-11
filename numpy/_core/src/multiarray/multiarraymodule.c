@@ -100,6 +100,9 @@ NPY_NO_EXPORT int set_matmul_flags(PyObject *d); /* in ufunc_object.c */
 NPY_NO_EXPORT PyObject *
 _umath_strings_richcompare(
         PyArrayObject *self, PyArrayObject *other, int cmp_op, int rstrip);
+NPY_NO_EXPORT PyObject *
+array_minmax(PyObject *module,
+        PyObject *const *args, Py_ssize_t len_args, PyObject *kwnames);
 
 
 NPY_NO_EXPORT int
@@ -4565,6 +4568,9 @@ static struct PyMethodDef array_module_methods[] = {
     {"count_nonzero",
         (PyCFunction)array_count_nonzero,
         METH_FASTCALL, NULL},
+    {"_minmax",
+        (PyCFunction)array_minmax,
+        METH_FASTCALL | METH_KEYWORDS, NULL},
     {"empty",
         (PyCFunction)array_empty,
         METH_FASTCALL | METH_KEYWORDS, NULL},

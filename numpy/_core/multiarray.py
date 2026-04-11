@@ -19,6 +19,7 @@ from ._multiarray_umath import (  # noqa: F401
     _flagdict,
     _get_madvise_hugepage,
     _get_ndarray_c_version,
+    _minmax,
     _monotonicity,
     _place,
     _reconstruct,

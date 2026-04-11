@@ -972,6 +972,17 @@ foreach gen_mtargets : [
     ]
   ],
   [
+    'minmax_strided.dispatch.h',
+    src_file.process('src/umath/minmax_strided.dispatch.c.src'),
+    [
+      ASIMD, NEON,
+      X86_V4, X86_V3, X86_V2,
+      VSX2,
+      VXE, VX,
+      LSX,
+    ]
+  ],
+  [
     'loops_modulo.dispatch.h',
     src_file.process('src/umath/loops_modulo.dispatch.c.src'),
     [
@@ -1148,6 +1159,7 @@ src_multiarray = multiarray_gen_headers + [
   src_file.process('src/multiarray/lowlevel_strided_loops.c.src'),
   'src/multiarray/mapping.c',
   'src/multiarray/methods.c',
+  'src/multiarray/minmax.c',
   'src/multiarray/multiarraymodule.c',
   'src/multiarray/nditer_api.c',
   'src/multiarray/nditer_constr.c',
@@ -1202,6 +1214,7 @@ src_umath = umath_gen_headers + [
   'src/umath/dispatching.cpp',
   'src/umath/extobj.c',
   'src/umath/legacy_array_method.c',
+  'src/umath/minmax_reduction.c',
   'src/umath/override.c',
   'src/umath/reduction.c',
   src_file.process('src/umath/scalarmath.c.src'),

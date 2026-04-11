@@ -23,6 +23,7 @@ typedef struct npy_runtime_imports_struct {
     PyObject *_all;
     PyObject *_amax;
     PyObject *_amin;
+    PyObject *_minmax;
     PyObject *_any;
     PyObject *array_function_errmsg_formatter;
     PyObject *array_ufunc_errmsg_formatter;

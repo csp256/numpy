@@ -650,6 +650,90 @@ add_sfloats_resolve_descriptors(
 }
 
 
+static int
+sfloat_minmax(PyArrayMethod_Context *context,
+        char *const data[], npy_intp const dimensions[],
+        npy_intp const strides[], NpyAuxData *NPY_UNUSED(auxdata))
+{
+    double fin = ((PyArray_SFloatDescr *)context->descriptors[0])->scaling;
+    double fmin_out = ((PyArray_SFloatDescr *)context->descriptors[1])->scaling;
+    double fmax_out = ((PyArray_SFloatDescr *)context->descriptors[2])->scaling;
+    double to_min = fin / fmin_out;
+    double to_max = fin / fmax_out;
+    if (check_factor(to_min) < 0) {
+        return -1;
+    }
+    if (check_factor(to_max) < 0) {
+        return -1;
+    }
+
+    npy_intp N = dimensions[0];
+    char *in = data[0];
+    char *min_out = data[1];
+    char *max_out = data[2];
+    for (npy_intp i = 0; i < N; i++) {
+        double raw_in = *(double *)in;
+        double value = raw_in * fin;
+        double current_min = (*(double *)min_out) * fmin_out;
+        double current_max = (*(double *)max_out) * fmax_out;
+
+        if (!(current_min <= value || npy_isnan(current_min))) {
+            *(double *)min_out = raw_in * to_min;
+        }
+        if (!(current_max >= value || npy_isnan(current_max))) {
+            *(double *)max_out = raw_in * to_max;
+        }
+        in += strides[0];
+        min_out += strides[1];
+        max_out += strides[2];
+    }
+    return 0;
+}
+
+
+static NPY_CASTING
+sfloat_minmax_resolve_descriptors(
+        PyArrayMethodObject *NPY_UNUSED(self),
+        PyArray_DTypeMeta *NPY_UNUSED(dtypes[3]),
+        PyArray_Descr *given_descrs[3],
+        PyArray_Descr *loop_descrs[3],
+        npy_intp *NPY_UNUSED(view_offset))
+{
+    Py_INCREF(given_descrs[0]);
+    loop_descrs[0] = given_descrs[0];
+
+    if (given_descrs[1] == NULL) {
+        Py_INCREF(given_descrs[0]);
+        loop_descrs[1] = given_descrs[0];
+    }
+    else {
+        Py_INCREF(given_descrs[1]);
+        loop_descrs[1] = given_descrs[1];
+    }
+    if (given_descrs[2] == NULL) {
+        Py_INCREF(given_descrs[0]);
+        loop_descrs[2] = given_descrs[0];
+    }
+    else {
+        Py_INCREF(given_descrs[2]);
+        loop_descrs[2] = given_descrs[2];
+    }
+
+    double fin = ((PyArray_SFloatDescr *)loop_descrs[0])->scaling;
+    double fmin_out = ((PyArray_SFloatDescr *)loop_descrs[1])->scaling;
+    double fmax_out = ((PyArray_SFloatDescr *)loop_descrs[2])->scaling;
+
+    if (fin == fmin_out && fin == fmax_out) {
+        return NPY_NO_CASTING;
+    }
+    if (npy_fabs(fin) == npy_fabs(fmin_out)
+            && npy_fabs(fin) == npy_fabs(fmax_out)) {
+        return NPY_EQUIV_CASTING;
+    }
+    return NPY_SAME_KIND_CASTING;
+}
+
+
 /*
  * We define the hypot loop using the "PyUFunc_AddWrappingLoop" API.
  * We use this very narrowly for mapping to the double hypot loop currently.
@@ -1022,10 +1106,29 @@ sfloat_init_ufuncs(void) {
     argsort_spec.casting = NPY_NO_CASTING;
     argsort_spec.flags = NPY_METH_NO_FLOATINGPOINT_ERRORS;
 
+    PyArray_DTypeMeta *minmax_dtypes[3] = {
+            &PyArray_SFloatDType, &PyArray_SFloatDType, &PyArray_SFloatDType};
+    PyType_Slot minmax_slots[3] = {
+        {NPY_METH_resolve_descriptors, &sfloat_minmax_resolve_descriptors},
+        {NPY_METH_strided_loop, &sfloat_minmax},
+        {0, NULL}
+    };
+    PyArrayMethod_Spec minmax_spec = {
+        .nin = 1,
+        .nout = 2,
+        .dtypes = minmax_dtypes,
+        .slots = minmax_slots,
+    };
+    minmax_spec.name = "sfloat_minmax";
+    minmax_spec.casting = NPY_SAME_KIND_CASTING;
+    minmax_spec.flags = NPY_METH_NO_FLOATINGPOINT_ERRORS |
+            NPY_METH_IS_REORDERABLE;
+
     /* here we chose weirdish names to test the lookup mechanism */
     PyUFunc_LoopSlot loops[] = {
         {"multiply", &multiply_spec},
         {"_core._multiarray_umath.add", &add_spec},
+        {"minmax", &minmax_spec},
         // These names must match exactly right now (not ufuncs)
         {"sort", &sort_spec},
         {"argsort", &argsort_spec},

@@ -19,7 +19,7 @@ __all__ = [
     'all', 'amax', 'amin', 'any', 'argmax',
     'argmin', 'argpartition', 'argsort', 'around', 'choose', 'clip',
     'compress', 'cumprod', 'cumsum', 'cumulative_prod', 'cumulative_sum',
-    'diagonal', 'mean', 'max', 'min', 'matrix_transpose',
+    'diagonal', 'mean', 'max', 'min', 'minmax', 'matrix_transpose',
     'ndim', 'nonzero', 'partition', 'prod', 'ptp', 'put',
     'ravel', 'repeat', 'reshape', 'resize', 'round',
     'searchsorted', 'shape', 'size', 'sort', 'squeeze',
@@ -3146,6 +3146,15 @@ def _min_dispatcher(a, axis=None, out=None, keepdims=None, initial=None,
     return (a, out)
 
 
+def _minmax_dispatcher(a, axis=None, out=None, keepdims=None, initial=None,
+                       where=None):
+    if out is None:
+        return (a,)
+    if isinstance(out, tuple):
+        return (a,) + tuple(o for o in out if o is not None)
+    return (a, out)
+
+
 @array_function_dispatch(_min_dispatcher)
 def min(a, axis=None, out=None, keepdims=np._NoValue, initial=np._NoValue,
         where=np._NoValue):
@@ -3260,6 +3269,55 @@ def min(a, axis=None, out=None, keepdims=np._NoValue, initial=np._NoValue,
     """
     return _wrapreduction(a, np.minimum, 'min', axis, None, out,
                           keepdims=keepdims, initial=initial, where=where)
+
+
+@array_function_dispatch(_minmax_dispatcher)
+def minmax(a, axis=None, out=None, keepdims=np._NoValue,
+           initial=np._NoValue, where=np._NoValue):
+    """
+    Return the minimum and maximum of an array or along an axis.
+
+    Parameters
+    ----------
+    a : array_like
+        Input data.
+    axis : None or int or tuple of ints, optional
+        Axis or axes along which to operate. By default, flattened input is
+        used.
+    out : tuple of ndarray or None, optional
+        Optional output arrays as ``(out_min, out_max)``.
+    keepdims : bool, optional
+        If True, the reduced axes are left in the result with size one.
+    initial : scalar or tuple of scalars, optional
+        Initial value used for the reduction. If a tuple is given, it must be
+        ``(initial_min, initial_max)``.
+    where : array_like of bool, optional
+        Elements to include in the reduction.
+
+    Returns
+    -------
+    minmax : tuple
+        A 2-tuple ``(minimum, maximum)``.
+    """
+    passkwargs = {k: v for k, v in {
+        "keepdims": keepdims,
+        "initial": initial,
+        "where": where,
+    }.items() if v is not np._NoValue}
+
+    if type(a) is not mu.ndarray:
+        try:
+            reduction = getattr(a, "minmax")
+        except AttributeError:
+            pass
+        else:
+            try:
+                return reduction(axis=axis, out=out, **passkwargs)
+            except TypeError:
+                pass
+        return _methods._minmax_fallback(a, axis=axis, out=out, **passkwargs)
+
+    return _methods._minmax(a, axis=axis, out=out, **passkwargs)
 
 
 @array_function_dispatch(_min_dispatcher)

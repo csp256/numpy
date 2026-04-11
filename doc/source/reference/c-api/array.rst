@@ -1929,7 +1929,8 @@ with the rest of the ArrayMethod API.
             the default module. Examples: ``sin``, ``strings.str_len``,
             ``numpy.strings:str_len``.
             Note that some names are supported but do not directly correspond
-            to ufuncs: ``"sort"``, ``"argsort"``, ``"real"``, ``"imag"``.
+            to ufuncs: ``"sort"``, ``"argsort"``, ``"real"``, ``"imag"``,
+            ``"minmax"``.
             (These do use ufunc-likes or even ufuncs internally.)
 
         .. c:member:: PyArrayMethod_Spec *spec
@@ -1945,11 +1946,39 @@ with the rest of the ArrayMethod API.
     handles the registration of methods for the ufunc-like functions
     ``sort`` and ``argsort`` (see :ref:`array-methods-sorting` for details),
     as well as for the array attributes ``.real`` and ``.imag`` needed
-    for user defined complex DTypes (with ``"real"`` and ``"imag"`` as names).
+    for user defined complex DTypes (with ``"real"`` and ``"imag"`` as names),
+    and for the combined reduction used by :func:`numpy.minmax`
+    (with ``"minmax"`` as the name).
 
     The ``slots`` argument must be a  NULL-terminated array of
     `PyUFunc_LoopSlot` (see above), which give the name of the
     ufunc and spec needed to create the loop.
+
+.. _array-methods-minmax:
+
+Combined Min/Max Reductions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+User-defined DTypes can provide a fused implementation for
+:func:`numpy.minmax` by registering an ArrayMethod with the special name
+``"minmax"`` via :c:func:`PyUFunc_AddLoopsFromSpecs`.
+
+The ``"minmax"`` spec must have ``nin=1`` and ``nout=2``. The single input is
+the operand being reduced; the two outputs are the running minimum and running
+maximum accumulators. The strided loop should update both outputs in place for
+each input element it sees.
+
+The reduction machinery handles axis iteration, ``keepdims``, ``where``,
+packing the optional ``initial=`` values, and creating the final output arrays.
+The ArrayMethod's ``resolve_descriptors`` function may validate or specialize
+the two output descriptors just like for ufuncs. If the implementation supports
+reordered iteration over multiple axes, it should set
+``NPY_METH_IS_REORDERABLE``.
+
+If a DType does not register a ``"minmax"`` loop, :func:`numpy.minmax`
+continues to work by falling back to separate minimum and maximum reductions.
+Registering the dedicated loop is therefore an optimization hook rather than a
+correctness requirement.
 
 .. c:function:: int PyUFunc_AddPromoter( \
                         PyObject *ufunc, PyObject *DType_tuple, PyObject *promoter)

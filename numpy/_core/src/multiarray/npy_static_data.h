@@ -51,6 +51,7 @@ typedef struct npy_interned_str_struct {
     PyObject *array_dealloc;
     PyObject *real;
     PyObject *imag;
+    PyObject *minmax;
     PyObject *sort;
     PyObject *argsort;
 } npy_interned_str_struct;

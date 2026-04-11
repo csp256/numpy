@@ -17,6 +17,7 @@ from numpy._globals import _NoValue
 bool_dt = mu.dtype("bool")
 umr_maximum = um.maximum.reduce
 umr_minimum = um.minimum.reduce
+umr_minmax = mu._minmax
 umr_sum = um.add.reduce
 umr_prod = um.multiply.reduce
 umr_bitwise_count = um.bitwise_count
@@ -43,6 +44,64 @@ def _amax(a, axis=None, out=None, keepdims=False,
 def _amin(a, axis=None, out=None, keepdims=False,
           initial=_NoValue, where=True):
     return umr_minimum(a, axis, None, out, keepdims, initial, where)
+
+def _split_minmax_initial(initial):
+    if initial is _NoValue:
+        return _NoValue, _NoValue
+    if isinstance(initial, tuple):
+        if len(initial) != 2:
+            raise TypeError("initial must be a scalar or a length-2 tuple")
+        return initial
+    return initial, initial
+
+def _split_minmax_out(out):
+    if out is None:
+        return None, None
+    if not isinstance(out, tuple) or len(out) != 2:
+        raise TypeError("out must be None or a length-2 tuple")
+    return out
+
+def _minmax_fallback(a, axis=None, out=None, keepdims=False,
+                     initial=_NoValue, where=True):
+    initial_min, initial_max = _split_minmax_initial(initial)
+    out_min, out_max = _split_minmax_out(out)
+
+    overlap = (
+        out_min is not None
+        and out_max is not None
+        and (out_min is out_max or np.may_share_memory(out_min, out_max))
+    )
+    temp_min = np.empty_like(out_min) if overlap else out_min
+    temp_max = np.empty_like(out_max) if overlap else out_max
+
+    res_min = umr_minimum(a, axis, None, temp_min, keepdims, initial_min, where)
+    res_max = umr_maximum(a, axis, None, temp_max, keepdims, initial_max, where)
+
+    if overlap:
+        out_max[...] = res_max
+        out_min[...] = res_min
+        res_min = out_min
+        res_max = out_max
+    return res_min, res_max
+
+def _minmax(a, axis=None, out=None, keepdims=False,
+            initial=_NoValue, where=True):
+    initial_min, initial_max = _split_minmax_initial(initial)
+    out_min, out_max = _split_minmax_out(out)
+
+    res = umr_minmax(
+        a, axis, out_min, out_max,
+        keepdims=keepdims,
+        initial_min=initial_min,
+        initial_max=initial_max,
+        where=where,
+    )
+    if res is NotImplemented:
+        return _minmax_fallback(
+            a, axis=axis, out=out, keepdims=keepdims,
+            initial=initial, where=where,
+        )
+    return res
 
 def _sum(a, axis=None, dtype=None, out=None, keepdims=False,
          initial=_NoValue, where=True):

@@ -220,6 +220,9 @@ PyUFunc_AddLoopsFromSpecs(PyUFunc_LoopSlot *slots)
         else if (strcmp(slot->name, "imag") == 0) {
             Py_XSETREF(ufunc, Py_NewRef(npy_interned_str.imag));
         }
+        else if (strcmp(slot->name, "minmax") == 0) {
+            Py_XSETREF(ufunc, Py_NewRef(npy_interned_str.minmax));
+        }
         else if (strcmp(slot->name, "sort") == 0) {
             Py_XSETREF(ufunc, Py_NewRef(npy_interned_str.sort));
         }
@@ -240,6 +243,11 @@ PyUFunc_AddLoopsFromSpecs(PyUFunc_LoopSlot *slots)
         }
         else if (ufunc == npy_interned_str.imag) {
             if (set_static_method<&NPY_DType_Slots::imag_meth, true>(slot->spec) < 0) {
+                goto finish;
+            }
+        }
+        else if (ufunc == npy_interned_str.minmax) {
+            if (set_static_method<&NPY_DType_Slots::minmax_meth, true>(slot->spec) < 0) {
                 goto finish;
             }
         }

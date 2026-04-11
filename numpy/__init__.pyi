@@ -246,6 +246,7 @@ from numpy._core.fromnumeric import (
     ptp,
     max,
     min,
+    minmax,
     amax,
     amin,
     prod,
@@ -619,7 +620,7 @@ __all__ = [
     "shares_memory", "may_share_memory",
     "all", "amax", "amin", "any", "argmax", "argmin", "argpartition", "argsort",
     "around", "choose", "clip", "compress", "cumprod", "cumsum", "cumulative_prod",
-    "cumulative_sum", "diagonal", "mean", "max", "min", "matrix_transpose", "ndim",
+    "cumulative_sum", "diagonal", "mean", "max", "min", "minmax", "matrix_transpose", "ndim",
     "nonzero", "partition", "prod", "ptp", "put", "ravel", "repeat", "reshape",
     "resize", "round", "searchsorted", "shape", "size", "sort", "squeeze", "std", "sum",
     "swapaxes", "take", "trace", "transpose", "var",
@@ -1886,6 +1887,17 @@ class _ArrayOrScalarCommon:
         initial: _NumberLike_co | _NoValueType = ...,
         where: _ArrayLikeBool_co | _NoValueType = ...,
     ) -> ArrayT: ...
+
+    def minmax(
+        self,
+        /,
+        axis: _ShapeLike | None = None,
+        out: tuple[ndarray | None, ndarray | None] | None = None,
+        *,
+        keepdims: py_bool | _NoValueType = ...,
+        initial: Any | tuple[Any, Any] | _NoValueType = ...,
+        where: _ArrayLikeBool_co | _NoValueType = ...,
+    ) -> tuple[Any, Any]: ...
 
     @overload
     def sum(

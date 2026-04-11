@@ -723,6 +723,63 @@ class matrix(N.ndarray):
         """
         return N.ndarray.min(self, axis, out, keepdims=True)._collapse(axis)
 
+    def minmax(self, axis=None, out=None, keepdims=False, initial=None,
+               where=True):
+        """
+        Return the minimum and maximum value along an axis.
+
+        Parameters
+        ----------
+        See `numpy.minmax` for complete descriptions.
+
+        See Also
+        --------
+        numpy.minmax, ndarray.minmax
+
+        Notes
+        -----
+        This is the same as `ndarray.minmax`, but returns a tuple whose
+        elements preserve `matrix` reduction conventions.
+        """
+        out_min = out_max = None
+        raw_out = None
+        if out is not None:
+            if not isinstance(out, tuple) or len(out) != 2:
+                raise TypeError("out must be None or a length-2 tuple")
+            out_min, out_max = out
+            raw_out = tuple(
+                None if arr is None else
+                arr.view(N.ndarray) if isinstance(arr, matrix) else arr
+                for arr in out
+            )
+
+        res_min, res_max = N.ndarray.minmax(
+            self, axis=axis, out=raw_out, keepdims=True,
+            initial=initial, where=where,
+        )
+
+        if out is None:
+            res_min = asmatrix(res_min)
+            res_max = asmatrix(res_max)
+        else:
+            res_min = out_min if out_min is not None else asmatrix(res_min)
+            res_max = out_max if out_max is not None else asmatrix(res_max)
+
+        if keepdims:
+            return res_min, res_max
+
+        if isinstance(res_min, matrix):
+            res_min = res_min._collapse(axis)
+        elif axis is None:
+            res_min = res_min[0, 0]
+
+        if isinstance(res_max, matrix):
+            res_max = res_max._collapse(axis)
+        elif axis is None:
+            res_max = res_max[0, 0]
+
+        return res_min, res_max
+
     def argmin(self, axis=None, out=None):
         """
         Indexes of the minimum values along an axis.

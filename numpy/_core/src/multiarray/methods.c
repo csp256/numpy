@@ -357,6 +357,13 @@ array_min(PyArrayObject *self,
 }
 
 static PyObject *
+array_minmax(PyArrayObject *self,
+        PyObject *const *args, Py_ssize_t len_args, PyObject *kwnames)
+{
+    NPY_FORWARD_NDARRAY_METHOD(_minmax);
+}
+
+static PyObject *
 array_swapaxes(PyArrayObject *self, PyObject *args)
 {
     int axis1, axis2;
@@ -2970,6 +2977,9 @@ NPY_NO_EXPORT PyMethodDef array_methods[] = {
         METH_FASTCALL | METH_KEYWORDS, NULL},
     {"min",
         (PyCFunction)array_min,
+        METH_FASTCALL | METH_KEYWORDS, NULL},
+    {"minmax",
+        (PyCFunction)array_minmax,
         METH_FASTCALL | METH_KEYWORDS, NULL},
     {"nonzero",
         (PyCFunction)array_nonzero,

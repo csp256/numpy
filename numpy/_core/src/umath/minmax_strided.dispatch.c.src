@@ -1,0 +1,402 @@
+#define _UMATHMODULE
+#define _MULTIARRAYMODULE
+#define NPY_NO_DEPRECATED_API NPY_API_VERSION
+
+#include "simd/simd.h"
+#include "loops_utils.h"
+#include "array_method.h"
+#include "numpy/npy_math.h"
+
+
+/*******************************************************************************
+ ** Scalar intrinsics
+ ******************************************************************************/
+#define scalar_max_i(A, B) ((A > B) ? A : B)
+#define scalar_min_i(A, B) ((A < B) ? A : B)
+#define scalar_max(A, B) ((A >= B || npy_isnan(A)) ? A : B)
+#define scalar_max_f scalar_max
+#define scalar_max_d scalar_max
+#define scalar_min(A, B) ((A <= B || npy_isnan(A)) ? A : B)
+#define scalar_min_f scalar_min
+#define scalar_min_d scalar_min
+
+#ifndef NPY_DISABLE_OPTIMIZATION
+/**begin repeat
+ * #type = npy_float, npy_double#
+ * #sfx = f32, f64#
+ * #c_sfx = f, d#
+ * #isa_sfx = s, d#
+ * #sse_type = __m128, __m128d#
+ */
+/**begin repeat1
+ * #op = max, min#
+ * #neon_instr = fmax, fmin#
+ */
+#ifdef NPY_HAVE_SSE2
+#undef scalar_@op@_@c_sfx@
+NPY_FINLINE @type@ scalar_@op@_@c_sfx@(@type@ a, @type@ b) {
+    @sse_type@ va = _mm_set_s@isa_sfx@(a);
+    @sse_type@ vb = _mm_set_s@isa_sfx@(b);
+    @sse_type@ rv = _mm_@op@_s@isa_sfx@(va, vb);
+    @sse_type@ nn = _mm_cmpord_s@isa_sfx@(va, va);
+    #ifdef NPY_HAVE_SSE41
+    rv = _mm_blendv_p@isa_sfx@(va, rv, nn);
+    #else
+    rv = _mm_xor_p@isa_sfx@(va, _mm_and_p@isa_sfx@(_mm_xor_p@isa_sfx@(va, rv), nn));
+    #endif
+    return _mm_cvts@isa_sfx@_@sfx@(rv);
+}
+#endif
+#ifdef __aarch64__
+#undef scalar_@op@_@c_sfx@
+NPY_FINLINE @type@ scalar_@op@_@c_sfx@(@type@ a, @type@ b) {
+    @type@ result = 0;
+    __asm(
+        "@neon_instr@ %@isa_sfx@[result], %@isa_sfx@[a], %@isa_sfx@[b]"
+        : [result] "=w" (result)
+        : [a] "w" (a), [b] "w" (b)
+    );
+    return result;
+}
+#endif
+/**end repeat1**/
+/**end repeat**/
+#endif
+
+
+/*******************************************************************************
+ ** Defining the fused minmax kernels
+ ******************************************************************************/
+/**begin repeat
+ * #TYPE = BOOL, BYTE, UBYTE, SHORT, USHORT, INT, UINT, LONGLONG, ULONGLONG, FLOAT, DOUBLE#
+ * #type = npy_bool, npy_byte, npy_ubyte, npy_short, npy_ushort, npy_int, npy_uint, npy_longlong, npy_ulonglong, npy_float, npy_double#
+ * #sfx = u8, s8, u8, s16, u16, s32, u32, s64, u64, f32, f64#
+ * #simd_chk = NPY_SIMD*9, NPY_SIMD_F32, NPY_SIMD_F64#
+ * #is_fp = 0*9, 1, 1#
+ * #scalar_sfx = i*9, f, d#
+ */
+#define SCALAR_MIN scalar_min_@scalar_sfx@
+#define SCALAR_MAX scalar_max_@scalar_sfx@
+#if @simd_chk@
+    #if @is_fp@
+        #define VMIN npyv_minn_@sfx@
+        #define VMAX npyv_maxn_@sfx@
+        #define VREDUCE_MIN npyv_reduce_minn_@sfx@
+        #define VREDUCE_MAX npyv_reduce_maxn_@sfx@
+    #else
+        #define VMIN npyv_min_@sfx@
+        #define VMAX npyv_max_@sfx@
+        #define VREDUCE_MIN npyv_reduce_min_@sfx@
+        #define VREDUCE_MAX npyv_reduce_max_@sfx@
+    #endif
+
+static inline void
+simd_minmax_reduce_c_@TYPE@(const npyv_lanetype_@sfx@ *ip,
+        npyv_lanetype_@sfx@ *min_out, npyv_lanetype_@sfx@ *max_out,
+        npy_intp len)
+{
+    if (len < 1) {
+        return;
+    }
+    const int vstep = npyv_nlanes_@sfx@;
+    const int wstep = vstep * 8;
+    npyv_@sfx@ acc_min = npyv_setall_@sfx@(min_out[0]);
+    npyv_@sfx@ acc_max = npyv_setall_@sfx@(max_out[0]);
+
+    for (; len >= wstep; len -= wstep, ip += wstep) {
+        npyv_@sfx@ v0 = npyv_load_@sfx@(ip + vstep * 0);
+        npyv_@sfx@ v1 = npyv_load_@sfx@(ip + vstep * 1);
+        npyv_@sfx@ v2 = npyv_load_@sfx@(ip + vstep * 2);
+        npyv_@sfx@ v3 = npyv_load_@sfx@(ip + vstep * 3);
+        npyv_@sfx@ v4 = npyv_load_@sfx@(ip + vstep * 4);
+        npyv_@sfx@ v5 = npyv_load_@sfx@(ip + vstep * 5);
+        npyv_@sfx@ v6 = npyv_load_@sfx@(ip + vstep * 6);
+        npyv_@sfx@ v7 = npyv_load_@sfx@(ip + vstep * 7);
+
+        npyv_@sfx@ min01 = VMIN(v0, v1);
+        npyv_@sfx@ min23 = VMIN(v2, v3);
+        npyv_@sfx@ min45 = VMIN(v4, v5);
+        npyv_@sfx@ min67 = VMIN(v6, v7);
+        npyv_@sfx@ max01 = VMAX(v0, v1);
+        npyv_@sfx@ max23 = VMAX(v2, v3);
+        npyv_@sfx@ max45 = VMAX(v4, v5);
+        npyv_@sfx@ max67 = VMAX(v6, v7);
+
+        acc_min = VMIN(acc_min, VMIN(VMIN(min01, min23), VMIN(min45, min67)));
+        acc_max = VMAX(acc_max, VMAX(VMAX(max01, max23), VMAX(max45, max67)));
+    }
+    for (; len >= vstep; len -= vstep, ip += vstep) {
+        npyv_@sfx@ v = npyv_load_@sfx@(ip);
+        acc_min = VMIN(acc_min, v);
+        acc_max = VMAX(acc_max, v);
+    }
+
+    npyv_lanetype_@sfx@ min_val = VREDUCE_MIN(acc_min);
+    npyv_lanetype_@sfx@ max_val = VREDUCE_MAX(acc_max);
+    for (; len > 0; --len, ++ip) {
+        npyv_lanetype_@sfx@ value = *ip;
+        min_val = SCALAR_MIN(min_val, value);
+        max_val = SCALAR_MAX(max_val, value);
+    }
+    min_out[0] = min_val;
+    max_out[0] = max_val;
+}
+
+static inline void
+simd_minmax_binary_ccc_@TYPE@(const npyv_lanetype_@sfx@ *ip,
+        npyv_lanetype_@sfx@ *min_out, npyv_lanetype_@sfx@ *max_out,
+        npy_intp len)
+{
+#if NPY_SIMD_WIDTH == 128
+    const int vectors_per_loop = 4;
+#else
+    const int vectors_per_loop = 2;
+#endif
+    const int vstep = npyv_nlanes_@sfx@;
+    const int elem_per_loop = vectors_per_loop * vstep;
+    npy_intp i = 0;
+
+    for (; i + elem_per_loop <= len; i += elem_per_loop) {
+        npyv_@sfx@ vin0 = npyv_load_@sfx@(ip + i + vstep * 0);
+        npyv_@sfx@ vmin0 = npyv_load_@sfx@(min_out + i + vstep * 0);
+        npyv_@sfx@ vmax0 = npyv_load_@sfx@(max_out + i + vstep * 0);
+        npyv_store_@sfx@(min_out + i + vstep * 0, VMIN(vin0, vmin0));
+        npyv_store_@sfx@(max_out + i + vstep * 0, VMAX(vin0, vmax0));
+
+        npyv_@sfx@ vin1 = npyv_load_@sfx@(ip + i + vstep * 1);
+        npyv_@sfx@ vmin1 = npyv_load_@sfx@(min_out + i + vstep * 1);
+        npyv_@sfx@ vmax1 = npyv_load_@sfx@(max_out + i + vstep * 1);
+        npyv_store_@sfx@(min_out + i + vstep * 1, VMIN(vin1, vmin1));
+        npyv_store_@sfx@(max_out + i + vstep * 1, VMAX(vin1, vmax1));
+
+#if NPY_SIMD_WIDTH == 128
+        npyv_@sfx@ vin2 = npyv_load_@sfx@(ip + i + vstep * 2);
+        npyv_@sfx@ vmin2 = npyv_load_@sfx@(min_out + i + vstep * 2);
+        npyv_@sfx@ vmax2 = npyv_load_@sfx@(max_out + i + vstep * 2);
+        npyv_store_@sfx@(min_out + i + vstep * 2, VMIN(vin2, vmin2));
+        npyv_store_@sfx@(max_out + i + vstep * 2, VMAX(vin2, vmax2));
+
+        npyv_@sfx@ vin3 = npyv_load_@sfx@(ip + i + vstep * 3);
+        npyv_@sfx@ vmin3 = npyv_load_@sfx@(min_out + i + vstep * 3);
+        npyv_@sfx@ vmax3 = npyv_load_@sfx@(max_out + i + vstep * 3);
+        npyv_store_@sfx@(min_out + i + vstep * 3, VMIN(vin3, vmin3));
+        npyv_store_@sfx@(max_out + i + vstep * 3, VMAX(vin3, vmax3));
+#endif
+    }
+    for (; i + vstep <= len; i += vstep) {
+        npyv_@sfx@ vin = npyv_load_@sfx@(ip + i);
+        npyv_@sfx@ vmin = npyv_load_@sfx@(min_out + i);
+        npyv_@sfx@ vmax = npyv_load_@sfx@(max_out + i);
+        npyv_store_@sfx@(min_out + i, VMIN(vin, vmin));
+        npyv_store_@sfx@(max_out + i, VMAX(vin, vmax));
+    }
+    for (; i < len; ++i) {
+        npyv_lanetype_@sfx@ value = ip[i];
+        min_out[i] = SCALAR_MIN(value, min_out[i]);
+        max_out[i] = SCALAR_MAX(value, max_out[i]);
+    }
+}
+#endif
+
+static inline void
+scalar_reduce_strided_@TYPE@(const char *ip, npy_intp is,
+        @type@ *min_out, @type@ *max_out, npy_intp len)
+{
+    @type@ current_min = *min_out;
+    @type@ current_max = *max_out;
+
+#ifndef NPY_DISABLE_OPTIMIZATION
+    npy_intp i = 0;
+
+    if (len >= 8) {
+        @type@ min0 = current_min;
+        @type@ min1 = current_min;
+        @type@ min2 = current_min;
+        @type@ min3 = current_min;
+        @type@ min4 = current_min;
+        @type@ min5 = current_min;
+        @type@ min6 = current_min;
+        @type@ min7 = current_min;
+
+        @type@ max0 = current_max;
+        @type@ max1 = current_max;
+        @type@ max2 = current_max;
+        @type@ max3 = current_max;
+        @type@ max4 = current_max;
+        @type@ max5 = current_max;
+        @type@ max6 = current_max;
+        @type@ max7 = current_max;
+
+        for (; i + 7 < len; i += 8) {
+            @type@ v0 = *(@type@ *)(ip + (i + 0) * is);
+            @type@ v1 = *(@type@ *)(ip + (i + 1) * is);
+            @type@ v2 = *(@type@ *)(ip + (i + 2) * is);
+            @type@ v3 = *(@type@ *)(ip + (i + 3) * is);
+            @type@ v4 = *(@type@ *)(ip + (i + 4) * is);
+            @type@ v5 = *(@type@ *)(ip + (i + 5) * is);
+            @type@ v6 = *(@type@ *)(ip + (i + 6) * is);
+            @type@ v7 = *(@type@ *)(ip + (i + 7) * is);
+
+            min0 = SCALAR_MIN(min0, v0);
+            min1 = SCALAR_MIN(min1, v1);
+            min2 = SCALAR_MIN(min2, v2);
+            min3 = SCALAR_MIN(min3, v3);
+            min4 = SCALAR_MIN(min4, v4);
+            min5 = SCALAR_MIN(min5, v5);
+            min6 = SCALAR_MIN(min6, v6);
+            min7 = SCALAR_MIN(min7, v7);
+
+            max0 = SCALAR_MAX(max0, v0);
+            max1 = SCALAR_MAX(max1, v1);
+            max2 = SCALAR_MAX(max2, v2);
+            max3 = SCALAR_MAX(max3, v3);
+            max4 = SCALAR_MAX(max4, v4);
+            max5 = SCALAR_MAX(max5, v5);
+            max6 = SCALAR_MAX(max6, v6);
+            max7 = SCALAR_MAX(max7, v7);
+        }
+
+        min0 = SCALAR_MIN(min0, min1);
+        min2 = SCALAR_MIN(min2, min3);
+        min4 = SCALAR_MIN(min4, min5);
+        min6 = SCALAR_MIN(min6, min7);
+        min0 = SCALAR_MIN(min0, min2);
+        min4 = SCALAR_MIN(min4, min6);
+        current_min = SCALAR_MIN(min0, min4);
+
+        max0 = SCALAR_MAX(max0, max1);
+        max2 = SCALAR_MAX(max2, max3);
+        max4 = SCALAR_MAX(max4, max5);
+        max6 = SCALAR_MAX(max6, max7);
+        max0 = SCALAR_MAX(max0, max2);
+        max4 = SCALAR_MAX(max4, max6);
+        current_max = SCALAR_MAX(max0, max4);
+    }
+
+    ip += is * i;
+    for (; i < len; ++i, ip += is) {
+        @type@ value = *(@type@ *)ip;
+        current_min = SCALAR_MIN(current_min, value);
+        current_max = SCALAR_MAX(current_max, value);
+    }
+#else
+    for (npy_intp i = 0; i < len; ++i, ip += is) {
+        @type@ value = *(@type@ *)ip;
+        current_min = SCALAR_MIN(current_min, value);
+        current_max = SCALAR_MAX(current_max, value);
+    }
+#endif
+
+    *min_out = current_min;
+    *max_out = current_max;
+}
+
+NPY_NO_EXPORT int NPY_CPU_DISPATCH_CURFX(@TYPE@_minmax_strided)(
+        PyArrayMethod_Context *NPY_UNUSED(context), char *const *data,
+        npy_intp const *dimensions, npy_intp const *strides,
+        NpyAuxData *NPY_UNUSED(auxdata))
+{
+    char *ip = data[0];
+    char *min_out = data[1];
+    char *max_out = data[2];
+    npy_intp len = dimensions[0];
+    npy_intp is = strides[0];
+    npy_intp min_stride = strides[1];
+    npy_intp max_stride = strides[2];
+
+#if @simd_chk@
+    if (min_stride == 0 && max_stride == 0
+            && (is == sizeof(@type@) || is == -(npy_intp)sizeof(@type@))) {
+        const npyv_lanetype_@sfx@ *simd_ip =
+                (const npyv_lanetype_@sfx@ *)ip;
+        if (is < 0 && len > 0) {
+            simd_ip = (const npyv_lanetype_@sfx@ *)(ip + (len - 1) * is);
+        }
+        simd_minmax_reduce_c_@TYPE@(
+                simd_ip,
+                (npyv_lanetype_@sfx@ *)min_out,
+                (npyv_lanetype_@sfx@ *)max_out,
+                len);
+        npyv_cleanup();
+        #if @is_fp@
+        npy_clear_floatstatus_barrier((char *)dimensions);
+        #endif
+        return 0;
+    }
+    if (is == sizeof(@type@)
+            && min_stride == sizeof(@type@)
+            && max_stride == sizeof(@type@)
+            && !is_mem_overlap(ip, is, min_out, min_stride, len)
+            && !is_mem_overlap(ip, is, max_out, max_stride, len)
+            && !is_mem_overlap(min_out, min_stride, max_out, max_stride, len)) {
+        simd_minmax_binary_ccc_@TYPE@(
+                (const npyv_lanetype_@sfx@ *)ip,
+                (npyv_lanetype_@sfx@ *)min_out,
+                (npyv_lanetype_@sfx@ *)max_out,
+                len);
+        npyv_cleanup();
+        #if @is_fp@
+        npy_clear_floatstatus_barrier((char *)dimensions);
+        #endif
+        return 0;
+    }
+#endif
+
+#ifndef NPY_DISABLE_OPTIMIZATION
+    if (min_stride == 0 && max_stride == 0) {
+        scalar_reduce_strided_@TYPE@(
+                ip, is, (@type@ *)min_out, (@type@ *)max_out, len);
+    }
+    else {
+        npy_intp i = 0;
+        for (; i + 3 < len; i += 4) {
+            /**begin repeat1
+             * #idx = 0, 1, 2, 3#
+             */
+            @type@ value@idx@ = *(@type@ *)(ip + (i + @idx@) * is);
+            @type@ current_min@idx@ = *(@type@ *)(min_out + (i + @idx@) * min_stride);
+            @type@ current_max@idx@ = *(@type@ *)(max_out + (i + @idx@) * max_stride);
+            *(@type@ *)(min_out + (i + @idx@) * min_stride) =
+                    SCALAR_MIN(value@idx@, current_min@idx@);
+            *(@type@ *)(max_out + (i + @idx@) * max_stride) =
+                    SCALAR_MAX(value@idx@, current_max@idx@);
+            /**end repeat1**/
+        }
+        ip += is * i;
+        min_out += min_stride * i;
+        max_out += max_stride * i;
+        for (; i < len; ++i, ip += is, min_out += min_stride, max_out += max_stride) {
+            @type@ value = *(@type@ *)ip;
+            @type@ current_min = *(@type@ *)min_out;
+            @type@ current_max = *(@type@ *)max_out;
+            *(@type@ *)min_out = SCALAR_MIN(value, current_min);
+            *(@type@ *)max_out = SCALAR_MAX(value, current_max);
+        }
+    }
+#else
+    for (npy_intp i = 0; i < len; ++i, ip += is, min_out += min_stride, max_out += max_stride) {
+        @type@ value = *(@type@ *)ip;
+        @type@ current_min = *(@type@ *)min_out;
+        @type@ current_max = *(@type@ *)max_out;
+        *(@type@ *)min_out = SCALAR_MIN(value, current_min);
+        *(@type@ *)max_out = SCALAR_MAX(value, current_max);
+    }
+#endif
+#if @simd_chk@
+    npyv_cleanup();
+#endif
+#if @is_fp@
+    npy_clear_floatstatus_barrier((char *)dimensions);
+#endif
+    return 0;
+}
+
+#undef SCALAR_MIN
+#undef SCALAR_MAX
+#if @simd_chk@
+    #undef VMIN
+    #undef VMAX
+    #undef VREDUCE_MIN
+    #undef VREDUCE_MAX
+#endif
+/**end repeat**/

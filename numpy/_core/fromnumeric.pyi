@@ -73,6 +73,7 @@ __all__ = [
     "mean",
     "max",
     "min",
+    "minmax",
     "matrix_transpose",
     "ndim",
     "nonzero",
@@ -1745,6 +1746,16 @@ def amin(
 ) -> NDArray[Any]: ...
 
 min = amin
+
+def minmax(
+    a: ArrayLike,
+    axis: _ShapeLike | None = None,
+    out: tuple[NDArray[Any] | None, NDArray[Any] | None] | None = None,
+    *,
+    keepdims: bool | _NoValueType = ...,
+    initial: Any | tuple[Any, Any] | _NoValueType = ...,
+    where: _ArrayLikeBool_co | _NoValueType = ...,
+) -> tuple[Any, Any]: ...
 
 # keep in sync with `cumsum` above
 @overload

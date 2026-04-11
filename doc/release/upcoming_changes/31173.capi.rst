@@ -1,0 +1,5 @@
+* ``PyUFunc_AddLoopsFromSpecs`` now documents the special ``"minmax"``
+  ArrayMethod name used by :func:`numpy.minmax`. User-defined DTypes can
+  register a fused combined min/max reduction with ``nin=1`` and ``nout=2``,
+  while NumPy continues to fall back to separate minimum and maximum
+  reductions when no dedicated ``"minmax"`` loop is provided.

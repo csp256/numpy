@@ -290,7 +290,8 @@ class TestMatrixReturn:
             'searchsorted', 'setflags', 'setfield', 'sort',
             'partition', 'argpartition', 'to_device',
             'take', 'tofile', 'tolist', 'tobytes', 'all', 'any',
-            'sum', 'argmax', 'argmin', 'min', 'max', 'mean', 'var', 'ptp',
+            'sum', 'argmax', 'argmin', 'min', 'max', 'minmax',
+            'mean', 'var', 'ptp',
             'prod', 'std', 'ctypes', 'bitwise_count',
             ]
         for attrib in dir(a):
@@ -309,6 +310,39 @@ class TestMatrixReturn:
         c, d = matrix([0.0]).nonzero()
         assert_(type(c) is np.ndarray)
         assert_(type(d) is np.ndarray)
+
+    def test_minmax(self):
+        x = matrix([[1, 2, 3], [4, 5, 6]])
+
+        mn, mx = x.minmax()
+        assert_equal(mn, 1)
+        assert_equal(mx, 6)
+
+        mn0, mx0 = x.minmax(axis=0)
+        assert_(type(mn0) is matrix)
+        assert_(type(mx0) is matrix)
+        assert_array_equal(mn0, matrix([[1, 2, 3]]))
+        assert_array_equal(mx0, matrix([[4, 5, 6]]))
+
+        mn1, mx1 = np.minmax(x, axis=1)
+        assert_(type(mn1) is matrix)
+        assert_(type(mx1) is matrix)
+        assert_array_equal(mn1, matrix([[1], [4]]))
+        assert_array_equal(mx1, matrix([[3], [6]]))
+
+        mnk, mxk = np.minmax(x, keepdims=True)
+        assert_(type(mnk) is matrix)
+        assert_(type(mxk) is matrix)
+        assert_array_equal(mnk, matrix([[1]]))
+        assert_array_equal(mxk, matrix([[6]]))
+
+        out_min = matrix(np.empty((1, 3)))
+        out_max = matrix(np.empty((1, 3)))
+        res_min, res_max = np.minmax(x, axis=0, out=(out_min, out_max))
+        assert_(res_min is out_min)
+        assert_(res_max is out_max)
+        assert_array_equal(out_min, matrix([[1, 2, 3]]))
+        assert_array_equal(out_max, matrix([[4, 5, 6]]))
 
 
 class TestIndexing:

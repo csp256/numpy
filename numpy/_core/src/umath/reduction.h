@@ -68,4 +68,16 @@ PyUFunc_ReduceWrapper(PyArrayMethod_Context *context,
         PyObject *initial, PyArray_ReduceLoopFunc *loop,
         npy_intp buffersize, const char *funcname, int errormask);
 
+/*
+ * Execute a fused min/max reduction if the input DType registered a dedicated
+ * minmax ArrayMethod. Returns 1 on success, 0 when no compatible fused hook
+ * exists, and -1 on error.
+ */
+NPY_NO_EXPORT int
+PyArray_MinMaxReduction(PyArrayObject *operand,
+        PyArrayObject *out_min, PyArrayObject *out_max,
+        PyArrayObject *wheremask, int naxes, int *axes, int keepdims,
+        PyObject *initial_min, PyObject *initial_max, const char *funcname,
+        PyArrayObject **result_min, PyArrayObject **result_max);
+
 #endif

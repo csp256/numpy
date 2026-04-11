@@ -35,6 +35,9 @@
 #include "extobj.h"  /* for _extobject_contextvar exposure */
 #include "ufunc_type_resolution.h"
 
+NPY_NO_EXPORT int
+init_minmax_ufuncs(void);
+
 /* Automatically generated code to define all ufuncs: */
 #include "funcs.inc"
 #include "__umath_generated.c"
@@ -276,6 +279,10 @@ int initumath(PyObject *m)
     }
 
     if (init_real_imag_ufuncs(m) < 0) {
+        return -1;
+    }
+
+    if (init_minmax_ufuncs() < 0) {
         return -1;
     }
 

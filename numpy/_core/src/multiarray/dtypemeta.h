@@ -99,6 +99,8 @@ typedef struct {
     /* Definition for real and imaginary parts, and the (internal) ufuncs */
     PyBoundArrayMethodObject *real_meth;
     PyBoundArrayMethodObject *imag_meth;
+    /* Combined min/max reduction hook used by np.minmax */
+    PyBoundArrayMethodObject *minmax_meth;
 } NPY_DType_Slots;
 
 // This must be updated if new slots before within_dtype_castingimpl
