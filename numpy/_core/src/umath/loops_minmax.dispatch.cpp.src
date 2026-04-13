@@ -1,0 +1,823 @@
+#define _UMATHMODULE
+#define _MULTIARRAYMODULE
+#define NPY_NO_DEPRECATED_API NPY_API_VERSION
+
+#include "simd/simd.hpp"
+#include "loops_utils.h"
+#include "loops.h"
+#include "lowlevel_strided_loops.h"
+// Provides the various *_LOOP macros
+#include "fast_loop_macros.h"
+
+#include <cstdint>
+#include <limits>
+#include <type_traits>
+
+/*******************************************************************************
+ ** Scalar intrinsics
+ ******************************************************************************/
+// signed/unsigned int
+#define scalar_max_i(A, B) ((A > B) ? A : B)
+#define scalar_min_i(A, B) ((A < B) ? A : B)
+// fp, propagates NaNs
+#define scalar_max(A, B) ((A >= B || npy_isnan(A)) ? A : B)
+#define scalar_max_f scalar_max
+#define scalar_max_d scalar_max
+#define scalar_max_l scalar_max
+#define scalar_min(A, B) ((A <= B || npy_isnan(A)) ? A : B)
+#define scalar_min_f scalar_min
+#define scalar_min_d scalar_min
+#define scalar_min_l scalar_min
+// fp, ignores NaNs
+#define scalar_maxp_f fmaxf
+#define scalar_maxp_d fmax
+#define scalar_maxp_l fmaxl
+#define scalar_minp_f fminf
+#define scalar_minp_d fmin
+#define scalar_minp_l fminl
+
+// special optimization for fp scalars propagates NaNs
+// since there're no C99 support for it
+#ifndef NPY_DISABLE_OPTIMIZATION
+/**begin repeat
+ * #type = npy_float, npy_double#
+ * #sfx = f32, f64#
+ * #c_sfx = f, d#
+ * #isa_sfx = s, d#
+ * #sse_type = __m128, __m128d#
+ */
+/**begin repeat1
+ * #op = max, min#
+ * #neon_instr = fmax, fmin#
+ */
+#ifdef NPY_HAVE_SSE2
+#undef scalar_@op@_@c_sfx@
+NPY_FINLINE @type@ scalar_@op@_@c_sfx@(@type@ a, @type@ b) {
+    @sse_type@ va = _mm_set_s@isa_sfx@(a);
+    @sse_type@ vb = _mm_set_s@isa_sfx@(b);
+    @sse_type@ rv = _mm_@op@_s@isa_sfx@(va, vb);
+    // X86 handle second operand
+    @sse_type@ nn = _mm_cmpord_s@isa_sfx@(va, va);
+    #ifdef NPY_HAVE_SSE41
+    rv = _mm_blendv_p@isa_sfx@(va, rv, nn);
+    #else
+    rv = _mm_xor_p@isa_sfx@(va, _mm_and_p@isa_sfx@(_mm_xor_p@isa_sfx@(va, rv), nn));
+    #endif
+    return _mm_cvts@isa_sfx@_@sfx@(rv);
+}
+#endif // SSE2
+#ifdef __aarch64__
+#undef scalar_@op@_@c_sfx@
+NPY_FINLINE @type@ scalar_@op@_@c_sfx@(@type@ a, @type@ b) {
+    @type@ result = 0;
+    __asm(
+        "@neon_instr@ %@isa_sfx@[result], %@isa_sfx@[a], %@isa_sfx@[b]"
+        : [result] "=w" (result)
+        : [a] "w" (a), [b] "w" (b)
+    );
+    return result;
+}
+#endif // __aarch64__
+/**end repeat1**/
+/**end repeat**/
+#endif // NPY_DISABLE_OPTIMIZATION
+// mapping to double if its possible
+#if NPY_BITSOF_DOUBLE == NPY_BITSOF_LONGDOUBLE
+/**begin repeat
+ * #op = max, min, maxp, minp#
+ */
+    #undef scalar_@op@_l
+    #define scalar_@op@_l scalar_@op@_d
+/**end repeat**/
+#endif
+
+namespace {
+
+using namespace np::simd;
+#if NPY_HWY
+namespace hn = np::simd::hn;
+#endif
+
+struct maximum_tag {};
+struct minimum_tag {};
+struct fmax_tag {};
+struct fmin_tag {};
+
+template <typename T>
+using canonical_lane_t = std::conditional_t<
+    std::is_floating_point_v<T>,
+    std::conditional_t<(sizeof(T) == 4), float, double>,
+    std::conditional_t<
+        std::is_signed_v<T>,
+        std::conditional_t<
+            (sizeof(T) == 1), std::int8_t,
+            std::conditional_t<
+                (sizeof(T) == 2), std::int16_t,
+                std::conditional_t<(sizeof(T) == 4), std::int32_t, std::int64_t>
+            >
+        >,
+        std::conditional_t<
+            (sizeof(T) == 1), std::uint8_t,
+            std::conditional_t<
+                (sizeof(T) == 2), std::uint16_t,
+                std::conditional_t<(sizeof(T) == 4), std::uint32_t, std::uint64_t>
+            >
+        >
+    >
+>;
+
+template <typename T, typename Op>
+struct minmax_traits;
+
+template <typename T>
+struct minmax_traits<T, maximum_tag> {
+    static NPY_FINLINE T scalar(T a, T b)
+    {
+        if constexpr (std::is_floating_point_v<T>) {
+            return scalar_max(a, b);
+        }
+        else {
+            return scalar_max_i(a, b);
+        }
+    }
+
+#if NPY_HWY
+    static HWY_INLINE HWY_ATTR Vec<T> vector(Vec<T> a, Vec<T> b)
+    {
+        if constexpr (std::is_floating_point_v<T>) {
+            return MaximumPropagateNaN(a, b);
+        }
+        else {
+            return Max(a, b);
+        }
+    }
+#endif
+};
+
+template <typename T>
+struct minmax_traits<T, minimum_tag> {
+    static NPY_FINLINE T scalar(T a, T b)
+    {
+        if constexpr (std::is_floating_point_v<T>) {
+            return scalar_min(a, b);
+        }
+        else {
+            return scalar_min_i(a, b);
+        }
+    }
+
+#if NPY_HWY
+    static HWY_INLINE HWY_ATTR Vec<T> vector(Vec<T> a, Vec<T> b)
+    {
+        if constexpr (std::is_floating_point_v<T>) {
+            return MinimumPropagateNaN(a, b);
+        }
+        else {
+            return Min(a, b);
+        }
+    }
+#endif
+};
+
+template <typename T>
+struct minmax_traits<T, fmax_tag> {
+    static NPY_FINLINE T scalar(T a, T b)
+    {
+        if constexpr (std::is_same_v<T, npy_float>) {
+            return scalar_maxp_f(a, b);
+        }
+        else if constexpr (std::is_same_v<T, npy_double>) {
+            return scalar_maxp_d(a, b);
+        }
+        else {
+            return scalar_maxp_l(a, b);
+        }
+    }
+
+#if NPY_HWY
+    static HWY_INLINE HWY_ATTR Vec<T> vector(Vec<T> a, Vec<T> b)
+    {
+        return MaxIgnoreNaNLeftBias(a, b);
+    }
+#endif
+};
+
+template <typename T>
+struct minmax_traits<T, fmin_tag> {
+    static NPY_FINLINE T scalar(T a, T b)
+    {
+        if constexpr (std::is_same_v<T, npy_float>) {
+            return scalar_minp_f(a, b);
+        }
+        else if constexpr (std::is_same_v<T, npy_double>) {
+            return scalar_minp_d(a, b);
+        }
+        else {
+            return scalar_minp_l(a, b);
+        }
+    }
+
+#if NPY_HWY
+    static HWY_INLINE HWY_ATTR Vec<T> vector(Vec<T> a, Vec<T> b)
+    {
+        return MinIgnoreNaNLeftBias(a, b);
+    }
+#endif
+};
+
+#if NPY_HWY
+template <typename T, typename Op>
+static NPY_FINLINE T
+reduce_vector_lanes(const Vec<T>& acc)
+{
+    if constexpr (std::is_integral_v<T>) {
+        if constexpr (std::is_same_v<Op, maximum_tag>) {
+            return hn::ReduceMax(_Tag<T>(), acc);
+        }
+        else if constexpr (std::is_same_v<Op, minimum_tag>) {
+            return hn::ReduceMin(_Tag<T>(), acc);
+        }
+    }
+    T lanes[kMaxLanes<T>];
+    StoreU(acc, lanes);
+    T reduced = lanes[0];
+    const npy_intp vstep = static_cast<npy_intp>(Lanes<T>());
+    for (npy_intp i = 1; i < vstep; ++i) {
+        reduced = minmax_traits<T, Op>::scalar(reduced, lanes[i]);
+    }
+    return reduced;
+}
+
+template <typename T>
+static HWY_INLINE HWY_ATTR Vec<T>
+load_full_vec(const T* src, npy_intp stride)
+{
+    if (stride == 1) {
+        return LoadU(src);
+    }
+    using D = decltype(_Tag<T>());
+    using SignedD = hn::RebindToSigned<D>;
+    const SignedD di;
+    using index_t = hn::TFromD<SignedD>;
+    const auto indices = hn::Mul(
+        hn::Iota(di, 0),
+        hn::Set(di, static_cast<index_t>(stride))
+    );
+    return hn::GatherIndex(_Tag<T>(), src, indices);
+}
+
+template <typename T>
+static HWY_INLINE HWY_ATTR void
+store_full_vec(Vec<T> value, T* dst, npy_intp stride)
+{
+    if (stride == 1) {
+        StoreU(value, dst);
+        return;
+    }
+    using D = decltype(_Tag<T>());
+    using SignedD = hn::RebindToSigned<D>;
+    const SignedD di;
+    using index_t = hn::TFromD<SignedD>;
+    const auto indices = hn::Mul(
+        hn::Iota(di, 0),
+        hn::Set(di, static_cast<index_t>(stride))
+    );
+    hn::ScatterIndex(value, _Tag<T>(), dst, indices);
+}
+
+template <typename T>
+static NPY_FINLINE bool
+hwy_stride_ok(npy_intp stride_bytes)
+{
+    if (stride_bytes % static_cast<npy_intp>(sizeof(T)) != 0) {
+        return false;
+    }
+    const npy_intp stride = stride_bytes / static_cast<npy_intp>(sizeof(T));
+    using index_t = std::conditional_t<(sizeof(T) <= 4), int32_t, int64_t>;
+    return stride >= static_cast<npy_intp>(std::numeric_limits<index_t>::min()) &&
+           stride <= static_cast<npy_intp>(std::numeric_limits<index_t>::max());
+}
+
+template <typename T>
+static NPY_FINLINE bool
+hwy_stride_is(npy_intp stride_bytes, npy_intp stride_elems)
+{
+    return stride_bytes == stride_elems * static_cast<npy_intp>(sizeof(T));
+}
+
+template <typename T>
+static constexpr npy_intp
+hwy_short_reduce_cutoff()
+{
+    using Lane = canonical_lane_t<T>;
+    if constexpr (kSupportLane<Lane> && std::is_floating_point_v<Lane>) {
+        return static_cast<npy_intp>(Lanes<Lane>()) * 8;
+    }
+    return 0;
+}
+
+template <typename T, typename Op>
+static inline void
+highway_reduce_contig(const T* ip, T* op1, npy_intp len)
+{
+    using Lane = canonical_lane_t<T>;
+    if constexpr (kSupportLane<Lane>) {
+        if (len < 1) {
+            return;
+        }
+
+        constexpr int unroll = 8;
+        const npy_intp vstep = static_cast<npy_intp>(Lanes<Lane>());
+        const npy_intp wstep = vstep * unroll;
+        if constexpr (std::is_floating_point_v<Lane>) {
+            // Masked reductions execute this kernel on short True-runs. For
+            // those tiny segments, scalar code is faster than paying the
+            // vector setup and horizontal-reduction overhead.
+            if (len < wstep) {
+                Lane reduced = static_cast<Lane>(op1[0]);
+                for (npy_intp i = 0; i < len; ++i) {
+                    reduced = minmax_traits<Lane, Op>::scalar(
+                        reduced, static_cast<Lane>(ip[i])
+                    );
+                }
+                op1[0] = static_cast<T>(reduced);
+                return;
+            }
+        }
+
+        const auto* lane_ip = reinterpret_cast<const Lane*>(ip);
+        Vec<Lane> acc = Set(static_cast<Lane>(op1[0]));
+
+        for (; len >= wstep; len -= wstep, lane_ip += wstep) {
+        #ifdef NPY_HAVE_SSE2
+            NPY_PREFETCH(reinterpret_cast<const char*>(lane_ip + wstep), 0, 3);
+        #endif
+            const auto v0 = LoadU(lane_ip + vstep * 0);
+            const auto v1 = LoadU(lane_ip + vstep * 1);
+            const auto v2 = LoadU(lane_ip + vstep * 2);
+            const auto v3 = LoadU(lane_ip + vstep * 3);
+            const auto v4 = LoadU(lane_ip + vstep * 4);
+            const auto v5 = LoadU(lane_ip + vstep * 5);
+            const auto v6 = LoadU(lane_ip + vstep * 6);
+            const auto v7 = LoadU(lane_ip + vstep * 7);
+
+            const auto r01 = minmax_traits<Lane, Op>::vector(v0, v1);
+            const auto r23 = minmax_traits<Lane, Op>::vector(v2, v3);
+            const auto r45 = minmax_traits<Lane, Op>::vector(v4, v5);
+            const auto r67 = minmax_traits<Lane, Op>::vector(v6, v7);
+            const auto folded = minmax_traits<Lane, Op>::vector(
+                minmax_traits<Lane, Op>::vector(r01, r23),
+                minmax_traits<Lane, Op>::vector(r45, r67)
+            );
+            acc = minmax_traits<Lane, Op>::vector(acc, folded);
+        }
+        for (; len >= vstep; len -= vstep, lane_ip += vstep) {
+            acc = minmax_traits<Lane, Op>::vector(acc, LoadU(lane_ip));
+        }
+        Lane reduced = reduce_vector_lanes<Lane, Op>(acc);
+        for (; len > 0; --len, ++lane_ip) {
+            reduced = minmax_traits<Lane, Op>::scalar(reduced, *lane_ip);
+        }
+        op1[0] = static_cast<T>(reduced);
+    }
+}
+
+template <typename T, typename Op>
+static inline void
+highway_reduce_stride2(const T* ip, T* op1, npy_intp len)
+{
+    using Lane = canonical_lane_t<T>;
+    if constexpr (kSupportLane<Lane>) {
+        if (len < 1) {
+            return;
+        }
+
+        constexpr int unroll = 4;
+        const auto* lane_ip = reinterpret_cast<const Lane*>(ip);
+        const npy_intp vstep = static_cast<npy_intp>(Lanes<Lane>());
+        const npy_intp pstep = 2 * vstep;
+        const npy_intp wstep = unroll * vstep;
+        Vec<Lane> acc = Set(static_cast<Lane>(op1[0]));
+
+        for (; len >= wstep; len -= wstep, lane_ip += pstep * unroll) {
+            Vec<Lane> v0, odd0, v1, odd1, v2, odd2, v3, odd3;
+            hn::LoadInterleaved2(_Tag<Lane>(), lane_ip + pstep * 0, v0, odd0);
+            hn::LoadInterleaved2(_Tag<Lane>(), lane_ip + pstep * 1, v1, odd1);
+            hn::LoadInterleaved2(_Tag<Lane>(), lane_ip + pstep * 2, v2, odd2);
+            hn::LoadInterleaved2(_Tag<Lane>(), lane_ip + pstep * 3, v3, odd3);
+            const auto r01 = minmax_traits<Lane, Op>::vector(v0, v1);
+            const auto r23 = minmax_traits<Lane, Op>::vector(v2, v3);
+            acc = minmax_traits<Lane, Op>::vector(
+                acc, minmax_traits<Lane, Op>::vector(r01, r23)
+            );
+        }
+        for (; len >= vstep; len -= vstep, lane_ip += pstep) {
+            Vec<Lane> v, odd;
+            hn::LoadInterleaved2(_Tag<Lane>(), lane_ip, v, odd);
+            acc = minmax_traits<Lane, Op>::vector(acc, v);
+        }
+        Lane reduced = reduce_vector_lanes<Lane, Op>(acc);
+        for (; len > 0; --len, lane_ip += 2) {
+            reduced = minmax_traits<Lane, Op>::scalar(reduced, *lane_ip);
+        }
+        op1[0] = static_cast<T>(reduced);
+    }
+}
+
+template <typename T, typename Op>
+static inline void
+highway_binary_contig(const T* ip1, const T* ip2, T* op1, npy_intp len)
+{
+    using Lane = canonical_lane_t<T>;
+    if constexpr (kSupportLane<Lane>) {
+        // Note, 6x unroll was chosen for best results on Apple M1
+        constexpr int vector_bytes = static_cast<int>(sizeof(Lane) * Lanes<Lane>());
+        constexpr int vectors_per_loop = vector_bytes == 16 ? 6 : 2;
+        const auto* lhs = reinterpret_cast<const Lane*>(ip1);
+        const auto* rhs = reinterpret_cast<const Lane*>(ip2);
+        auto* out = reinterpret_cast<Lane*>(op1);
+        const npy_intp elem_per_vector = static_cast<npy_intp>(Lanes<Lane>());
+        const npy_intp elem_per_loop = vectors_per_loop * elem_per_vector;
+        npy_intp i = 0;
+
+        for (; (i + elem_per_loop) <= len; i += elem_per_loop) {
+            const auto v0 = LoadU(lhs + i + 0 * elem_per_vector);
+            const auto v1 = LoadU(lhs + i + 1 * elem_per_vector);
+            const auto u0 = LoadU(rhs + i + 0 * elem_per_vector);
+            const auto u1 = LoadU(rhs + i + 1 * elem_per_vector);
+            const auto m0 = minmax_traits<Lane, Op>::vector(v0, u0);
+            const auto m1 = minmax_traits<Lane, Op>::vector(v1, u1);
+            StoreU(m0, out + i + 0 * elem_per_vector);
+            StoreU(m1, out + i + 1 * elem_per_vector);
+        if constexpr (vector_bytes == 16) {
+            const auto v2 = LoadU(lhs + i + 2 * elem_per_vector);
+            const auto v3 = LoadU(lhs + i + 3 * elem_per_vector);
+            const auto v4 = LoadU(lhs + i + 4 * elem_per_vector);
+            const auto v5 = LoadU(lhs + i + 5 * elem_per_vector);
+            const auto u2 = LoadU(rhs + i + 2 * elem_per_vector);
+            const auto u3 = LoadU(rhs + i + 3 * elem_per_vector);
+            const auto u4 = LoadU(rhs + i + 4 * elem_per_vector);
+            const auto u5 = LoadU(rhs + i + 5 * elem_per_vector);
+            const auto m2 = minmax_traits<Lane, Op>::vector(v2, u2);
+            const auto m3 = minmax_traits<Lane, Op>::vector(v3, u3);
+            const auto m4 = minmax_traits<Lane, Op>::vector(v4, u4);
+            const auto m5 = minmax_traits<Lane, Op>::vector(v5, u5);
+            StoreU(m2, out + i + 2 * elem_per_vector);
+            StoreU(m3, out + i + 3 * elem_per_vector);
+            StoreU(m4, out + i + 4 * elem_per_vector);
+            StoreU(m5, out + i + 5 * elem_per_vector);
+        }
+        }
+        for (; (i + elem_per_vector) <= len; i += elem_per_vector) {
+            const auto v = LoadU(lhs + i);
+            const auto u = LoadU(rhs + i);
+            StoreU(minmax_traits<Lane, Op>::vector(v, u), out + i);
+        }
+        for (; i < len; ++i) {
+            op1[i] = static_cast<T>(
+                minmax_traits<Lane, Op>::scalar(lhs[i], rhs[i])
+            );
+        }
+    }
+}
+
+template <typename T, typename Op>
+static inline void
+highway_binary_stride2(const T* ip1, const T* ip2, T* op1, npy_intp len)
+{
+    using Lane = canonical_lane_t<T>;
+    if constexpr (kSupportLane<Lane>) {
+        const auto* lhs = reinterpret_cast<const Lane*>(ip1);
+        const auto* rhs = reinterpret_cast<const Lane*>(ip2);
+        auto* out = reinterpret_cast<Lane*>(op1);
+        const npy_intp vstep = static_cast<npy_intp>(Lanes<Lane>());
+        const npy_intp pstep = 2 * vstep;
+        for (; len >= vstep; len -= vstep, lhs += pstep, rhs += pstep, out += pstep) {
+            Vec<Lane> a, odd_a, b, odd_b, old_even, old_odd;
+            hn::LoadInterleaved2(_Tag<Lane>(), lhs, a, odd_a);
+            hn::LoadInterleaved2(_Tag<Lane>(), rhs, b, odd_b);
+            hn::LoadInterleaved2(_Tag<Lane>(), out, old_even, old_odd);
+            hn::StoreInterleaved2(
+                minmax_traits<Lane, Op>::vector(a, b), old_odd, _Tag<Lane>(), out
+            );
+        }
+        for (; len > 0; --len, lhs += 2, rhs += 2, out += 2) {
+            *out = minmax_traits<Lane, Op>::scalar(*lhs, *rhs);
+        }
+    }
+}
+
+template <typename T, typename Op>
+static inline void
+highway_binary_strided(
+    const T* ip1, npy_intp sip1,
+    const T* ip2, npy_intp sip2,
+    T* op1, npy_intp sop1,
+    npy_intp len
+)
+{
+    using Lane = canonical_lane_t<T>;
+    if constexpr (kSupportLane<Lane>) {
+        const auto* lhs = reinterpret_cast<const Lane*>(ip1);
+        const auto* rhs = reinterpret_cast<const Lane*>(ip2);
+        auto* out = reinterpret_cast<Lane*>(op1);
+        const npy_intp vstep = static_cast<npy_intp>(Lanes<Lane>());
+        for (; len >= vstep; len -= vstep,
+                            lhs += sip1 * vstep,
+                            rhs += sip2 * vstep,
+                            out += sop1 * vstep) {
+            const auto a = load_full_vec(lhs, sip1);
+            const auto b = load_full_vec(rhs, sip2);
+            store_full_vec(
+                minmax_traits<Lane, Op>::vector(a, b),
+                out, sop1
+            );
+        }
+        for (; len > 0; --len, lhs += sip1, rhs += sip2, out += sop1) {
+            *out = minmax_traits<Lane, Op>::scalar(*lhs, *rhs);
+        }
+    }
+}
+#endif
+
+/*******************************************************************************
+ ** Defining the SIMD kernels
+ ******************************************************************************/
+/**begin repeat
+ * #type = std::int8_t, std::uint8_t, std::int16_t, std::uint16_t,
+ *         std::int32_t, std::uint32_t, std::int64_t, std::uint64_t,
+ *         float, double#
+ * #sfx = s8, u8, s16, u16, s32, u32, s64, u64, f32, f64#
+ * #is_fp = 0*8, 1, 1#
+ */
+/**begin repeat1
+ * # intrin = max, min, maxp, minp#
+ * # op_tag = maximum_tag, minimum_tag, fmax_tag, fmin_tag#
+ * # fp_only = 0, 0, 1, 1#
+ */
+#if !@fp_only@ || @is_fp@
+static inline void
+simd_reduce_c_@intrin@_@sfx@(const void *vip, void *vop1, npy_intp len)
+{
+    const auto *ip = static_cast<const @type@ *>(vip);
+    auto *op1 = static_cast<@type@ *>(vop1);
+    highway_reduce_contig<@type@, @op_tag@>(ip, op1, len);
+}
+
+#if !@is_fp@
+static inline void
+simd_reduce_s_@intrin@_@sfx@(const void *vip, npy_intp sip, void *vop1, npy_intp len)
+{
+    const auto *ip = static_cast<const @type@ *>(vip);
+    auto *op1 = static_cast<@type@ *>(vop1);
+    (void)sip;
+    highway_reduce_stride2<@type@, @op_tag@>(ip, op1, len);
+}
+#endif
+
+static inline void
+simd_binary_ccc_@intrin@_@sfx@(const void *vip1, const void *vip2,
+                               void *vop1, npy_intp len)
+{
+    const auto *ip1 = static_cast<const @type@ *>(vip1);
+    const auto *ip2 = static_cast<const @type@ *>(vip2);
+    auto *op1 = static_cast<@type@ *>(vop1);
+    highway_binary_contig<@type@, @op_tag@>(ip1, ip2, op1, len);
+}
+
+#if !@is_fp@ || !defined(NPY_HAVE_NEON)
+static inline void
+simd_binary_@intrin@_@sfx@(const void *vip1, npy_intp sip1,
+                           const void *vip2, npy_intp sip2,
+                                 void *vop1, npy_intp sop1,
+                           npy_intp len)
+{
+    const auto *ip1 = static_cast<const @type@ *>(vip1);
+    const auto *ip2 = static_cast<const @type@ *>(vip2);
+    auto *op1 = static_cast<@type@ *>(vop1);
+#if !@is_fp@
+    (void)sip1;
+    (void)sip2;
+    (void)sop1;
+    highway_binary_stride2<@type@, @op_tag@>(ip1, ip2, op1, len);
+#else
+    highway_binary_strided<@type@, @op_tag@>(ip1, sip1, ip2, sip2, op1, sop1, len);
+#endif
+}
+#endif
+#endif
+/**end repeat1**/
+/**end repeat**/
+
+}  // namespace
+
+extern "C" {
+/**begin repeat
+ * #TYPE = UBYTE, USHORT, UINT, ULONG, ULONGLONG,
+ *         BYTE, SHORT, INT, LONG, LONGLONG,
+ *         FLOAT, DOUBLE, LONGDOUBLE#
+ */
+/**begin repeat1
+ * # kind = maximum, minimum, fmax, fmin#
+ */
+NPY_NO_EXPORT void @TYPE@_@kind@_scalar(
+    char **args, npy_intp const *dimensions, npy_intp const *steps
+);
+/**end repeat1**/
+/**end repeat**/
+}
+
+/*******************************************************************************
+ ** Defining ufunc inner functions
+ ******************************************************************************/
+/**begin repeat
+ * #TYPE = UBYTE, USHORT, UINT, ULONG, ULONGLONG,
+ *         BYTE, SHORT, INT, LONG, LONGLONG,
+ *         FLOAT, DOUBLE, LONGDOUBLE#
+ *
+ * #BTYPE = BYTE, SHORT, INT,  LONG, LONGLONG,
+ *          BYTE, SHORT, INT, LONG, LONGLONG,
+ *          FLOAT, DOUBLE, LONGDOUBLE#
+ * #type = npy_ubyte, npy_ushort, npy_uint, npy_ulong, npy_ulonglong,
+ *         npy_byte, npy_short, npy_int, npy_long, npy_longlong,
+ *         npy_float, npy_double, npy_longdouble#
+ *
+ * #is_fp = 0*10, 1*3#
+ * #is_unsigned = 1*5, 0*5, 0*3#
+ * #scalar_sfx = i*10, f, d, l#
+ */
+#undef TO_SIMD_SFX
+#if 0
+/**begin repeat1
+ * #len = 8, 16, 32, 64#
+ */
+#elif NPY_HWY && NPY_BITSOF_@BTYPE@ == @len@
+    #if @is_fp@
+        #define TO_SIMD_SFX(X) X##_f@len@
+        #if NPY_BITSOF_@BTYPE@ == 64 && !NPY_HWY_F64
+            #undef TO_SIMD_SFX
+        #endif
+    #elif @is_unsigned@
+        #define TO_SIMD_SFX(X) X##_u@len@
+    #else
+        #define TO_SIMD_SFX(X) X##_s@len@
+    #endif
+/**end repeat1**/
+#endif
+
+/**begin repeat1
+ * # kind = maximum, minimum, fmax, fmin#
+ * # intrin = max, min, maxp, minp#
+ * # fp_only = 0, 0, 1, 1#
+ */
+#if !@fp_only@ || (@is_fp@ && @fp_only@)
+#define SCALAR_OP scalar_@intrin@_@scalar_sfx@
+
+NPY_NO_EXPORT void NPY_CPU_DISPATCH_CURFX(@TYPE@_@kind@)
+(char **args, npy_intp const *dimensions, npy_intp const *steps, void *NPY_UNUSED(func))
+{
+    char *ip1 = args[0], *ip2 = args[1], *op1 = args[2];
+    npy_intp is1 = steps[0], is2 = steps[1], os1 = steps[2],
+             len = dimensions[0];
+#ifdef TO_SIMD_SFX
+    #undef STYPE
+    #define STYPE @type@
+    if (IS_BINARY_REDUCE) {
+        // reduce and contiguous
+    #if @is_fp@
+        if (is2 == sizeof(@type@) && len >= hwy_short_reduce_cutoff<STYPE>()) {
+            TO_SIMD_SFX(simd_reduce_c_@intrin@)(
+                (STYPE*)ip2, (STYPE*)op1, len
+            );
+            goto clear_fp;
+        }
+    #else
+        if (is2 == sizeof(@type@)) {
+            TO_SIMD_SFX(simd_reduce_c_@intrin@)(
+                (STYPE*)ip2, (STYPE*)op1, len
+            );
+            goto clear_fp;
+        }
+    #endif
+    #if !@is_fp@
+        if (is2 == -(npy_intp)sizeof(@type@)) {
+            TO_SIMD_SFX(simd_reduce_c_@intrin@)(
+                (STYPE*)(ip2 + (len - 1) * is2), (STYPE*)op1, len
+            );
+            goto clear_fp;
+        }
+        if (hwy_stride_is<STYPE>(is2, 2)) {
+            TO_SIMD_SFX(simd_reduce_s_@intrin@)(
+                (STYPE*)ip2, 2, (STYPE*)op1, len
+            );
+            goto clear_fp;
+        }
+        if (hwy_stride_is<STYPE>(is2, -2)) {
+            TO_SIMD_SFX(simd_reduce_s_@intrin@)(
+                (STYPE*)(ip2 + (len - 1) * is2), 2, (STYPE*)op1, len
+            );
+            goto clear_fp;
+        }
+    #endif
+    }
+    else if (!is_mem_overlap(ip1, is1, op1, os1, len) &&
+        !is_mem_overlap(ip2, is2, op1, os1, len)
+    ) {
+        // no overlap and operands are binary contiguous
+        if (IS_BINARY_CONT(@type@, @type@)) {
+            TO_SIMD_SFX(simd_binary_ccc_@intrin@)(
+                (STYPE*)ip1, (STYPE*)ip2, (STYPE*)op1, len
+            );
+            goto clear_fp;
+        }
+        if (is1 == -(npy_intp)sizeof(@type@) &&
+            is2 == -(npy_intp)sizeof(@type@) &&
+            os1 == -(npy_intp)sizeof(@type@)
+        ) {
+            TO_SIMD_SFX(simd_binary_ccc_@intrin@)(
+                (STYPE*)(ip1 + (len - 1) * is1),
+                (STYPE*)(ip2 + (len - 1) * is2),
+                (STYPE*)(op1 + (len - 1) * os1),
+                len
+            );
+            goto clear_fp;
+        }
+    #if !@is_fp@
+        if (sizeof(STYPE) < 8 &&
+            hwy_stride_is<STYPE>(is1, 2) &&
+            hwy_stride_is<STYPE>(is2, 2) &&
+            hwy_stride_is<STYPE>(os1, 2)
+        ) {
+            TO_SIMD_SFX(simd_binary_@intrin@)(
+                (STYPE*)ip1, 2,
+                (STYPE*)ip2, 2,
+                (STYPE*)op1, 2, len
+            );
+            goto clear_fp;
+        }
+        if (sizeof(STYPE) < 8 &&
+            hwy_stride_is<STYPE>(is1, -2) &&
+            hwy_stride_is<STYPE>(is2, -2) &&
+            hwy_stride_is<STYPE>(os1, -2)
+        ) {
+            TO_SIMD_SFX(simd_binary_@intrin@)(
+                (STYPE*)(ip1 + (len - 1) * is1), 2,
+                (STYPE*)(ip2 + (len - 1) * is2), 2,
+                (STYPE*)(op1 + (len - 1) * os1), 2, len
+            );
+            goto clear_fp;
+        }
+    #elif !defined(NPY_HAVE_NEON)
+        // keep the old stride-gating checks as a conservative bound for gather/scatter
+        if (hwy_stride_ok<STYPE>(is1) &&
+            hwy_stride_ok<STYPE>(is2) &&
+            hwy_stride_ok<STYPE>(os1)
+        ) {
+            TO_SIMD_SFX(simd_binary_@intrin@)(
+                (STYPE*)ip1, is1/sizeof(STYPE),
+                (STYPE*)ip2, is2/sizeof(STYPE),
+                (STYPE*)op1, os1/sizeof(STYPE), len
+            );
+            goto clear_fp;
+        }
+    #endif
+    }
+#endif // TO_SIMD_SFX
+    @TYPE@_@kind@_scalar(args, dimensions, steps);
+    return;
+#ifdef TO_SIMD_SFX
+clear_fp:;
+#endif
+#if @is_fp@
+    npy_clear_floatstatus_barrier((char*)dimensions);
+#endif
+}
+
+
+NPY_NO_EXPORT int NPY_CPU_DISPATCH_CURFX(@TYPE@_@kind@_indexed)
+(PyArrayMethod_Context *NPY_UNUSED(context), char *const *args, npy_intp const *dimensions, npy_intp const *steps, NpyAuxData *NPY_UNUSED(func))
+{
+    char *ip1 = args[0];
+    char *indxp = args[1];
+    char *value = args[2];
+    npy_intp is1 = steps[0], isindex = steps[1], isb = steps[2];
+    npy_intp n = dimensions[0];
+    npy_intp shape = steps[3];
+    npy_intp i;
+    @type@ *indexed;
+    for(i = 0; i < n; i++, indxp += isindex, value += isb) {
+        npy_intp indx = *(npy_intp *)indxp;
+        if (indx < 0) {
+            indx += shape;
+        }
+        indexed = (@type@ *)(ip1 + is1 * indx);
+        *indexed = SCALAR_OP(*indexed, *(@type@ *)value);
+    }
+    return 0;
+}
+
+#undef SCALAR_OP
+
+#endif // !fp_only || (is_fp && fp_only)
+/**end repeat1**/
+/**end repeat**/

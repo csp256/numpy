@@ -962,7 +962,7 @@ foreach gen_mtargets : [
   ],
   [
     'loops_minmax.dispatch.h',
-    src_file.process('src/umath/loops_minmax.dispatch.c.src'),
+    src_file.process('src/umath/loops_minmax.dispatch.cpp.src'),
     [
       ASIMD, NEON,
       X86_V4, X86_V3, X86_V2,
@@ -1194,6 +1194,7 @@ src_multiarray = multiarray_gen_headers + [
 src_umath = umath_gen_headers + [
   src_file.process('src/umath/funcs.inc.src'),
   src_file.process('src/umath/loops.c.src'),
+  src_file.process('src/umath/loops_minmax_scalar.dispatch.c.src'),
   src_file.process('src/umath/matmul.c.src'),
   src_file.process('src/umath/matmul.h.src'),
   'src/umath/ufunc_type_resolution.c',
